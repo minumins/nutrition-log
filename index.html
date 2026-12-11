@@ -301,9 +301,20 @@ body.dragmode,body.dragmode *{user-select:none;-webkit-user-select:none;cursor:g
 @media(max-width:600px){.items li.mh.g{grid-template-columns:auto minmax(0,1fr)}.items li.mh.g .mha{grid-column:2;padding-left:12px}}
 @media(max-width:600px){.items li.mh{grid-template-columns:minmax(0,1fr)}.mha{justify-content:flex-start;padding:0 0 8px 34px}table{font-size:13px}.wstat{grid-template-columns:repeat(2,minmax(0,1fr))}.mood span:not(.me){font-size:13px}.prev{grid-template-columns:repeat(2,minmax(0,1fr))}.label{padding:10px 12px 14px}.label h3{font-size:26px}.cards li{grid-template-columns:minmax(0,1fr)}.ca{justify-content:flex-start}.wstat b{font-size:18px}}
 @media(prefers-reduced-motion:reduce){.bar i,.chev,.row[data-nut] .nm::after{transition:none}}
+
+/* Installed desktop app with the title bar hidden (Chrome/Edge "window controls overlay"):
+   the page runs up to the top edge; a page-coloured strip there stays draggable. */
+.wco{display:none}
+@media (display-mode:window-controls-overlay){
+ .wco{display:block;position:fixed;top:0;left:env(titlebar-area-x,0);width:env(titlebar-area-width,100%);height:env(titlebar-area-height,0px);background:var(--bg);-webkit-app-region:drag;app-region:drag;z-index:9}
+ body{padding-top:env(titlebar-area-height,0px)}
+ .ovl{padding-top:calc(max(4vh,16px) + env(titlebar-area-height,0px))}
+ @media(min-width:900px){.left{top:calc(12px + env(titlebar-area-height,0px))}}
+}
 </style>
 </head>
 <body>
+<div class="wco" aria-hidden="true"></div>
 <div class="wrap">
   <header class="top">
     <div>
@@ -1737,7 +1748,15 @@ $('#sImpF').onchange=async e=>{
  try{const n=importBackup(JSON.parse(await f.text()));closeDlg($('#ovlSet'));showToast(n?'Backup imported.':'Nothing newer in that backup.')}
  catch(err){$('#sImpMsg').textContent=String(err.message||err).slice(0,160)}
 };
-if('serviceWorker' in navigator&&location.protocol==='https:')addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
+if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost')){
+ // When a new version of the app installs itself, reload once to show it.
+ const hadSW=!!navigator.serviceWorker.controller;let reloading=false;
+ navigator.serviceWorker.addEventListener('controllerchange',()=>{if(!hadSW||reloading)return;reloading=true;if(lsT)flushLocal();location.reload()});
+ addEventListener('load',()=>navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).then(reg=>{
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')reg.update().catch(()=>{})});
+  setInterval(()=>reg.update().catch(()=>{}),30*60*1000);
+ }).catch(()=>{}));
+}
 $('#sShow').onclick=()=>{if(DESK&&DESK.shell)DESK.shell.showItemInFolder(DIR+'/data').catch(e=>showToast(String(e.message||e).slice(0,120)))};
 $('#log').addEventListener('pointerdown',e=>{
  const g=e.target.closest('.grip');if(!g||!canWrite()||S.saveMode||(e.pointerType==='mouse'&&e.button!==0))return;
