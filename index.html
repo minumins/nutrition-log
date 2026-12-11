@@ -426,6 +426,14 @@ body.dragmode,body.dragmode *{user-select:none;-webkit-user-select:none;cursor:g
     <div class="acts" id="sStoreActs" hidden><button class="btn" type="button" id="sShow">Show folder</button></div>
     <div class="acts"><button class="btn" type="button" id="sExp">Export backup</button><button class="btn" type="button" id="sImp">Import backup</button><input type="file" id="sImpF" accept=".json,application/json" hidden></div>
     <p class="fine" id="sImpMsg" role="status"></p>
+    <h4>Sync with GitHub</h4>
+    <p class="fine">Keeps your log in a private GitHub repository, so it's the same on every device where you connect it. Each device still works offline and catches up when it's back online.</p>
+    <div id="ghForm">
+      <label class="field"><span>Private repository (owner/name)</span><input id="ghRepo" placeholder="yourname/nutrition-log-data" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></label>
+      <label class="field"><span>Access token</span><input id="ghTok" type="password" placeholder="github_pat_…" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></label>
+    </div>
+    <div class="acts"><button class="btn" type="button" id="ghConn">Connect</button><button class="btn" type="button" id="ghNow" hidden>Sync now</button><button class="btn" type="button" id="ghOff" hidden>Disconnect</button></div>
+    <p class="fine" id="ghState" role="status"></p>
     <h4>Theme</h4>
     <div class="sw" id="sPal" role="group" aria-label="Theme"></div>
     <div class="acts"><button class="btn pri" type="submit">Save settings</button><button class="btn" type="button" data-close>Cancel</button></div>
@@ -679,7 +687,7 @@ const resMeta=f=>f.own?'<span class="tag">Your label</span> '+fmt(f.v[0]*f.ss/10
    Whichever copy is newer wins and is copied to the other side. */
 const DIR='~/Desktop/Nutrition Log',DIR_SHOW='Desktop › Nutrition Log';
 const SIDES={acc:null,disk:null,ls:false,memory:false};
-const VER={acc:new Map(),disk:new Map()};
+const VER={acc:new Map(),disk:new Map(),gh:new Map()};
 let DESK=null;
 const chains={};
 function queue(key,fn,onErr){chains[key]=(chains[key]||Promise.resolve()).then(()=>fn().catch(e=>e&&e.code==='unavailable'?new Promise(r=>setTimeout(r,400+Math.random()*800)).then(fn):Promise.reject(e))).catch(onErr)}
@@ -728,6 +736,7 @@ function sync(k,local){
  const a=SIDES.acc,d=SIDES.disk;
  if(a&&!S.readonly&&!S.accErr&&(a.ready||local)&&(VER.acc.has(k)?VER.acc.get(k):-1)<cu)writeSide(k,'acc');
  if(d&&d.ready&&(VER.disk.has(k)?VER.disk.get(k):-1)<cu)writeSide(k,'disk');
+ if(GH&&GH.ready&&(VER.gh.has(k)?VER.gh.get(k):-1)<cu)ghMark(k);
  if(SIDES.ls)saveLocalSoon();
 }
 function incoming(k,b,side){const bu=b.updated||0;VER[side].set(k,bu);if(bu>curU(k))apply(k,b);sync(k,false)}
@@ -781,6 +790,157 @@ async function startDisk(){
   S.ready=true;renderAll();
  }catch(e){SIDES.disk=null;diskErr(e)}
 }
+
+/* ---------- sync through a private GitHub repository ----------
+   data/settings.json, data/library.json, data/weights.json, data/checkins.json and
+   data/days/YYYY-MM-DD.json, each holding {..., updated}; the newest copy of each file wins. */
+const GHC='nutritionLog.gh',GHS='nutritionLog.ghState';
+let GH=null,ghToastMsg='';
+const ghPath=k=>'data/'+(k.startsWith('day:')?'days/'+k.slice(4):k)+'.json';
+function ghKey(p){let m=/^data\/(settings|library|weights|checkins)\.json$/.exec(p);if(m)return m[1];m=/^data\/days\/(\d{4}-\d\d-\d\d)\.json$/.exec(p);return m?dayKey(m[1]):null}
+const ghText=b=>JSON.stringify(b,null,1)+'\n';
+function ghCfg(){try{const c=JSON.parse(localStorage.getItem(GHC)||'null');return c&&c.repo&&c.token?c:null}catch(e){return null}}
+function ghSaveState(){if(!GH)return;try{localStorage.setItem(GHS,JSON.stringify({repo:GH.repo,shas:GH.shas,ver:Object.fromEntries(VER.gh),base:GH.base,last:GH.last||0}))}catch(e){}}
+function ghMsg(st){return st===401?'GitHub refused the access token. It may have expired: paste a new one in Settings.':st===403?"The access token can't write to that repository. It needs Contents: Read and write.":st===404?"Couldn't find that repository. Check the name, and that the token was given access to it.":'GitHub answered with error '+st+'.'}
+async function ghFetch(path,opt){
+ opt=opt||{};const h={'Accept':'application/vnd.github+json','Authorization':'Bearer '+GH.token,'X-GitHub-Api-Version':'2022-11-28'};
+ if(opt.json!==undefined)h['Content-Type']='application/json';
+ return fetch('https://api.github.com/repos/'+GH.repo+path,{method:opt.method||'GET',cache:'no-store',headers:Object.assign(h,opt.headers||{}),body:opt.json!==undefined?JSON.stringify(opt.json):undefined});
+}
+async function ghJSON(path,opt){const r=await ghFetch(path,opt);if(!r.ok){const e=new Error(ghMsg(r.status));e.status=r.status;throw e}return r.json()}
+async function gitSha(txt){
+ const b=new TextEncoder().encode(txt),h=new TextEncoder().encode('blob '+b.length+'\0'),a=new Uint8Array(h.length+b.length);a.set(h);a.set(b,h.length);
+ return [...new Uint8Array(await crypto.subtle.digest('SHA-1',a))].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+function b64(txt){const b=new TextEncoder().encode(txt);let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));return btoa(s)}
+/* both devices changed the same file since they last synced: keep both sides' entries */
+function ghMerge(k,loc,rem,baseIds){
+ const B=new Set(baseIds||[]),newerRem=(rem.updated||0)>(loc.updated||0);
+ if(k.startsWith('day:')){
+  const L=new Map((loc.items||[]).map(i=>[i.id,i])),R=new Set((rem.items||[]).map(i=>i.id)),out=[];
+  for(const i of rem.items||[]){if(B.has(i.id)&&!L.has(i.id))continue;out.push(L.has(i.id)&&!newerRem?L.get(i.id):i)}
+  for(const i of loc.items||[]){if(!R.has(i.id)&&!B.has(i.id))out.push(i)}
+  return {date:k.slice(4),items:out};
+ }
+ if(k===KW||k===KJ){const f=k===KW?'w':'c',[o,n]=newerRem?[loc,rem]:[rem,loc];return {[f]:Object.assign({},o[f]||{},n[f]||{})}}
+ if(k===KL){const [o,n]=newerRem?[loc,rem]:[rem,loc],u=(x,y,key)=>{const m=new Map();for(const i of x||[])m.set(i[key],i);for(const i of y||[])m.set(i[key],i);return [...m.values()]};return {foods:u(o.foods,n.foods,'c'),meals:u(o.meals,n.meals,'id')}}
+ return null;
+}
+function ghMark(k){if(!GH)return;GH.pending.add(k);clearTimeout(GH.timer);GH.timer=setTimeout(()=>ghRun(false),1500)}
+async function ghPull(){
+ if(!GH.branch){
+  const r=await ghJSON('');
+  if(r.private===false){const e=new Error('That repository is public, so anyone could read your log. Make it private on GitHub, then connect again.');e.fatal=true;throw e}
+  GH.branch=r.default_branch||'main';
+ }
+ const r=await ghFetch('/git/trees/'+encodeURIComponent(GH.branch)+'?recursive=1');
+ let tree=[];
+ if(r.status===409||r.status===404)GH.empty=true;
+ else if(!r.ok){const e=new Error(ghMsg(r.status));e.status=r.status;throw e}
+ else{GH.empty=false;tree=(await r.json()).tree||[]}
+ const need=tree.filter(t=>t.type==='blob'&&ghKey(t.path)&&GH.shas[t.path]!==t.sha);
+ for(let i=0;i<need.length;i+=6){
+  await Promise.all(need.slice(i,i+6).map(async t=>{
+   const x=await ghFetch('/git/blobs/'+t.sha,{headers:{Accept:'application/vnd.github.raw+json'}});
+   if(!x.ok){const e=new Error(ghMsg(x.status));e.status=x.status;throw e}
+   let b=null;try{b=JSON.parse(await x.text())}catch(e){}
+   const k=ghKey(t.path);
+   if(b&&typeof b==='object'&&(!k.startsWith('day:')||Array.isArray(b.items))){
+    const bu=b.updated||0,prev=VER.gh.has(k)?VER.gh.get(k):-1,cu=curU(k);let m=null;
+    if(bu>prev&&cu>prev&&cu>=0&&cu!==bu)m=ghMerge(k,body(k),b,GH.base[k]);
+    if(m){m.updated=Math.max(bu,cu)+1;apply(k,m);GH.changed=true}
+    else if(bu>cu){apply(k,b);GH.changed=true}
+    VER.gh.set(k,bu);if(k.startsWith('day:'))GH.base[k]=b.items.map(i=>i.id);
+   }
+   GH.shas[t.path]=t.sha;
+  }));
+ }
+ GH.ready=true;
+ for(const k of allKeys()){const cu=curU(k);if(cu>=0&&(VER.gh.has(k)?VER.gh.get(k):-1)<cu)GH.pending.add(k)}
+ ghSaveState();
+}
+async function ghPush(){
+ const files=[];
+ for(const k of [...GH.pending]){
+  const b=body(k);
+  if(!b||(VER.gh.has(k)?VER.gh.get(k):-1)>=b.updated){GH.pending.delete(k);continue}
+  files.push({k,u:b.updated,path:ghPath(k),txt:ghText(b),ids:b.items?b.items.map(i=>i.id):null});
+ }
+ if(!files.length)return;
+ const done=async list=>{for(const f of list){GH.shas[f.path]=await gitSha(f.txt);VER.gh.set(f.k,f.u);if(f.ids)GH.base[f.k]=f.ids;if(curU(f.k)===f.u)GH.pending.delete(f.k)}GH.last=Date.now();ghSaveState()};
+ if(GH.empty){
+  const f=files.shift();
+  await ghJSON('/contents/'+f.path,{method:'PUT',json:{message:'Nutrition Log: start syncing',content:b64(f.txt),branch:GH.branch}});
+  GH.empty=false;await done([f]);if(!files.length)return;
+ }
+ const head=(await ghJSON('/git/ref/heads/'+encodeURIComponent(GH.branch))).object.sha;
+ const base=(await ghJSON('/git/commits/'+head)).tree.sha;
+ const t=await ghJSON('/git/trees',{method:'POST',json:{base_tree:base,tree:files.map(f=>({path:f.path,mode:'100644',type:'blob',content:f.txt}))}});
+ const days=files.filter(f=>f.k.startsWith('day:')).map(f=>f.k.slice(4)),other=files.filter(f=>!f.k.startsWith('day:')).map(f=>f.k);
+ const msg='Nutrition Log: '+[...days.slice(0,3),...other].join(', ')+(days.length>3?' and '+(days.length-3)+' more days':'');
+ const c=await ghJSON('/git/commits',{method:'POST',json:{message:msg,tree:t.sha,parents:[head]}});
+ const r=await ghFetch('/git/refs/heads/'+encodeURIComponent(GH.branch),{method:'PATCH',json:{sha:c.sha,force:false}});
+ if(r.status===422||r.status===409){const e=new Error('moved');e.moved=true;throw e}
+ if(!r.ok){const e=new Error(ghMsg(r.status));e.status=r.status;throw e}
+ await done(files);
+}
+function ghRun(pull){
+ if(!GH)return Promise.resolve();
+ const g=GH;
+ g.chain=(g.chain||Promise.resolve()).then(async()=>{
+  if(GH!==g)return;
+  g.busy=true;g.changed=false;renderGh();
+  try{
+   if(pull||!g.ready)await ghPull();
+   try{await ghPush()}catch(e){if(!e.moved)throw e;await ghPull();await ghPush()}
+   g.err='';g.offline=false;ghToastMsg='';g.last=Date.now();
+  }catch(e){
+   if(GH!==g)return;
+   if(e&&e.fatal){g.err=e.message;GH_LASTERR=e.message;ghStop(false)}
+   else if(e instanceof TypeError||!navigator.onLine){g.offline=true}
+   else{g.err=String(e.message||e).slice(0,200);if(ghToastMsg!==g.err){ghToastMsg=g.err;showToast("Couldn't sync with GitHub.")}}
+  }finally{
+   g.busy=false;
+   if(g.changed){g.changed=false;if(SIDES.ls)saveLocalSoon();renderAll()}else renderStatus();
+   if(GH===g)ghSaveState();
+  }
+ });
+ return g.chain;
+}
+function ghStart(c){
+ let st=null;try{st=JSON.parse(localStorage.getItem(GHS)||'null')}catch(e){}
+ GH={repo:c.repo,token:c.token,branch:null,ready:false,empty:false,pending:new Set(),shas:{},base:{},last:0,err:'',offline:false,busy:false};
+ VER.gh.clear();
+ if(st&&st.repo===c.repo){GH.shas=st.shas||{};GH.base=st.base||{};GH.last=st.last||0;for(const [k,v] of Object.entries(st.ver||{}))VER.gh.set(k,v)}
+ return ghRun(true);
+}
+function ghStop(forget){
+ if(GH)clearTimeout(GH.timer);GH=null;VER.gh.clear();
+ if(forget){try{localStorage.removeItem(GHC);localStorage.removeItem(GHS)}catch(e){}}
+ renderStatus();
+}
+function ghWhen(t){if(!t)return '';const d=new Date(t),n=new Date();return (d.toDateString()===n.toDateString()?'':d.toLocaleDateString('en-CA',{month:'short',day:'numeric'})+', ')+d.toLocaleTimeString('en-CA',{hour:'numeric',minute:'2-digit'})}
+function renderGh(){
+ const on=!!GH,el=$('#ghState');if(!el)return;
+ $('#ghForm').hidden=on;$('#ghConn').hidden=on;$('#ghNow').hidden=!on;$('#ghOff').hidden=!on;
+ let t='';
+ if(on){
+  t=GH.busy&&!GH.ready?'Connecting to '+GH.repo+'…':GH.busy?'Syncing with '+GH.repo+'…':'Connected to '+GH.repo+'.';
+  if(GH.last&&!GH.busy){const w=ghWhen(GH.last);t+=' Last synced '+w+(w.endsWith('.')?'':'.')}
+  if(GH.offline)t+=" You're offline; changes will sync when you're back online.";
+  if(GH.err)t+=' '+GH.err;
+ }else{const c=ghCfg();t=c?'':(GH_LASTERR||'Not connected.')}
+ el.textContent=t;el.classList.toggle('warn',!!(on&&GH.err)||(!on&&!!GH_LASTERR));
+}
+let GH_LASTERR='';
+function ghInit(){
+ const c=ghCfg();if(c)ghStart(c);
+ addEventListener('online',()=>{if(GH)ghRun(true)});
+ document.addEventListener('visibilitychange',()=>{if(GH&&document.visibilityState==='visible')ghRun(true)});
+ setInterval(()=>{if(GH&&GH.ready&&document.visibilityState==='visible')ghRun(true)},60000);
+ addEventListener('pagehide',()=>{if(GH&&GH.pending.size)ghRun(false)});
+}
+
 function drawIcon(){
  const c=document.createElement('canvas');c.width=c.height=256;const x=c.getContext('2d');
  x.fillStyle='#ffffff';x.fillRect(0,0,256,256);x.fillStyle='#111110';x.fillRect(0,0,256,14);x.fillRect(0,242,256,14);x.fillRect(0,0,14,256);x.fillRect(242,0,14,256);
@@ -801,7 +961,7 @@ async function initDesktop(desk){
  renderStatus();
 }
 async function initStore(){
- if(!(window.claude&&typeof window.claude.use==='function')){setupLocal();try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist()}catch(e){}return}
+ if(!(window.claude&&typeof window.claude.use==='function')){setupLocal();ghInit();try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist()}catch(e){}return}
  const C=window.claude&&typeof window.claude.use==='function'?window.claude:null;
  if(!C){setupLocal();return}
  const deskP=C.use('desktop').catch(()=>null);
@@ -1347,11 +1507,13 @@ function storageText(){
   else if(S.install==='installed')t+=' Open the installed Nutrition Log app to also save to your Desktop folder.';
   return t;
  }
- if(SIDES.ls)return 'Saved on this device. It does not sync with your Claude account, so export a backup now and then and keep it in Files.';
+ if(SIDES.ls&&GH)return GH.offline?"Saved on this device. You're offline; it will sync with GitHub when you're back online.":GH.ready?'Saved on this device and synced with your private GitHub repository.':'Saved on this device. Connecting to GitHub…';
+ if(SIDES.ls)return 'Saved on this device only. To use the same log on your other devices, turn on GitHub sync in Settings.';
  if(SIDES.memory)return "This view can't save. Entries disappear when you close it.";
  return '';
 }
 function renderStatus(slow){
+ renderGh();
  const el=$('#status'),btn=$('#stAct');let t='',act=null,warn=false;
  if(!S.foods)t=S.foodsErr?"The food list couldn't be loaded. Reload the page to try again.":'Loading 5,993 foods…';
  else if(!S.ready){
@@ -1366,6 +1528,7 @@ function renderStatus(slow){
   if(S.readonly){t+=" Changes can't be saved to your account from this view.";warn=true}
   if(S.diskErr){t+=' Desktop folder problem: '+S.diskErr;warn=true}
   if(SIDES.memory)warn=true;
+  if(GH&&GH.err){t+=' GitHub sync problem: '+GH.err;warn=true}
  }
  if(slow&&SIDES.acc&&!SIDES.acc.ready){t='Still reaching your Claude account; what you see may be out of date.';warn=true}
  el.textContent=t;el.classList.toggle('warn',warn||!!S.foodsErr);
@@ -1546,13 +1709,27 @@ async function exportBackup(){
 }
 function importBackup(o){
  if(!o||o.app!=='Nutrition Log'||!Array.isArray(o.days))throw new Error("That file isn't a Nutrition Log backup.");
- let n=0;const take=(k,b)=>{if(b&&(b.updated||0)>curU(k)){apply(k,b);n++}};
+ let n=0;const take=(k,b)=>{if(b&&(b.updated||0)>curU(k)){apply(k,b);sync(k,true);n++}};
  take(KS,o.settings);take(KL,o.library);take(KW,o.weights);take(KJ,o.checkins);
  for(const d of o.days)if(d&&/^\d{4}-\d\d-\d\d$/.test(d.date))take(dayKey(d.date),d);
  if(S.settings===null&&o.settings)S.settings=clone(o.settings.settings||{});
  if(S.u.lib<0)S.u.lib=0;
  flushLocal();renderAll();return n;
 }
+$('#ghConn').onclick=async()=>{
+ const repo=$('#ghRepo').value.trim().replace(/^https?:\/\/github\.com\//,'').replace(/\.git$/,'').replace(/\/+$/,''),token=$('#ghTok').value.trim();
+ GH_LASTERR='';
+ if(!/^[\w.-]+\/[\w.-]+$/.test(repo)){GH_LASTERR='Enter the repository as owner/name, for example yourname/nutrition-log-data.';renderGh();return}
+ if(!token){GH_LASTERR='Paste the access token from GitHub.';renderGh();return}
+ if(GH)ghStop(false);
+ await ghStart({repo,token});
+ if(GH&&GH.ready){try{localStorage.setItem(GHC,JSON.stringify({repo,token}))}catch(e){}$('#ghTok').value='';showToast('GitHub sync is on.')}
+ else{GH_LASTERR=(GH&&GH.offline)?"You're offline. Connect again when you're online.":((GH&&GH.err)||GH_LASTERR||"Couldn't connect.");ghStop(false)}
+ renderGh();
+};
+['#ghRepo','#ghTok'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('#ghConn').click()}}));
+$('#ghNow').onclick=()=>{if(GH)ghRun(true)};
+$('#ghOff').onclick=()=>{ghStop(true);GH_LASTERR='';showToast('GitHub sync is off. Your log stays on this device.')};
 $('#sExp').onclick=()=>exportBackup().catch(e=>showToast(String(e.message||e).slice(0,120)));
 $('#sImp').onclick=()=>$('#sImpF').click();
 $('#sImpF').onchange=async e=>{
