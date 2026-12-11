@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Nutrition Log</title>
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" id="themeColor" content="#ffffff">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Nutrition Log">
@@ -566,7 +566,11 @@ function applyPalette(p){
  if(th.id==='label')delete document.documentElement.dataset.palette;else document.documentElement.dataset.palette=th.id;
  const l=document.getElementById('themeFont'),u=fontURL([th.fam]);if(l&&l.getAttribute('href')!==u)l.setAttribute('href',u);
 }
+// Window title bar (installed app) and phone status bar take the page's background colour.
+function syncBar(){try{const c=getComputedStyle(document.body).backgroundColor,m=document.getElementById('themeColor');if(c&&m&&m.content!==c)m.content=c}catch(e){}}
 try{applyPalette(localStorage.getItem(LSP))}catch(e){}
+syncBar();try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',syncBar)}catch(e){}
+new MutationObserver(syncBar).observe(document.documentElement,{attributes:true,attributeFilter:['data-palette','data-theme','class','style']});
 
 /* ---------- targets (Health Canada DRI tables + Daily Values) ---------- */
 function targets(s){
