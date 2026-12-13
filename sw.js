@@ -1,5 +1,5 @@
 // Keeps the app and food list on the device so it opens offline.
-const CACHE='nutrition-log-v3';
+const CACHE='nutrition-log-v4';
 const CORE=['./','index.html','foods.json','manifest.webmanifest','icon-180.png','icon-192.png','icon-512.png'];
 // Always fetch past the browser's own HTTP cache, so a new version is never hidden behind an old copy.
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(CORE.map(u=>new Request(u,{cache:'reload'})))).then(()=>self.skipWaiting()))});

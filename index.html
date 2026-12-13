@@ -221,7 +221,12 @@ details{margin-top:14px}summary{cursor:pointer;font-weight:700;min-height:44px;d
 .swn{font-size:18px;font-weight:800;line-height:1.1}.swf{font-size:13px;font-weight:500;color:var(--mute)}
 .dots{display:flex}.dots i{width:24px;height:24px;border:1px solid rgba(128,128,128,.35)}
 .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 8px 8px 16px;display:none;gap:12px;align-items:center;z-index:20;max-width:calc(100vw - 32px);font-size:15px}
-.toast.on{display:flex}.toast .btn{background:var(--ink);color:var(--bg);border-color:var(--bg);min-height:38px}
+.toast.on{display:flex}
+.trOpen{display:block;margin-top:8px}.trOpen[hidden]{display:none}
+.trl{list-style:none;margin:8px 0 0;padding:0;border-top:1px solid var(--hair)}
+.trl li{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--hair)}
+.trl .tw{min-width:0}.trl .tw b{display:block;font-weight:700}.trl .tw small{display:block;color:var(--mute);font-size:13px;overflow-wrap:anywhere}
+.trl .em{color:var(--mute);padding:14px 0;display:block}.toast .btn{background:var(--ink);color:var(--bg);border-color:var(--bg);min-height:38px}
 .foot{margin-top:44px;border-top:3px solid var(--ink);padding-top:12px;font-size:14px;color:var(--mute);max-width:90ch}
 .foot p{margin:6px 0}
 [hidden]{display:none!important}
@@ -373,6 +378,7 @@ body.dragmode,body.dragmode *{user-select:none;-webkit-user-select:none;cursor:g
         <h3>Weight and feeling</h3>
         <div class="wstat" id="wStat"></div>
         <ul class="wlist" id="wList"></ul>
+        <button class="linkbtn trOpen" type="button" hidden>Recently deleted</button>
       </div>
       <div>
         <h3>Daily check-in</h3>
@@ -445,6 +451,9 @@ body.dragmode,body.dragmode *{user-select:none;-webkit-user-select:none;cursor:g
     </div>
     <div class="acts"><button class="btn" type="button" id="ghConn">Connect</button><button class="btn" type="button" id="ghNow" hidden>Sync now</button><button class="btn" type="button" id="ghOff" hidden>Disconnect</button></div>
     <p class="fine" id="ghState" role="status"></p>
+    <h4>Recently deleted</h4>
+    <p class="fine">Deleted foods, check-ins, meals and label foods stay here for 30 days on this device, so you can put them back. You can also press Ctrl+Z (⌘Z on a Mac or iPad keyboard) right after deleting.</p>
+    <div class="acts"><button class="btn trOpen" type="button">Show recently deleted</button></div>
     <h4>Theme</h4>
     <div class="sw" id="sPal" role="group" aria-label="Theme"></div>
     <div class="acts"><button class="btn pri" type="submit">Save settings</button><button class="btn" type="button" data-close>Cancel</button></div>
@@ -490,6 +499,14 @@ body.dragmode,body.dragmode *{user-select:none;-webkit-user-select:none;cursor:g
   </div>
 </div>
 
+<div class="ovl" id="ovlTrash" role="dialog" aria-modal="true" aria-labelledby="trTitle">
+  <div class="dlg">
+    <h3 id="trTitle">Recently deleted</h3>
+    <p class="fine">Kept for 30 days on this device. Restoring puts an entry back where it was and syncs it like any other change.</p>
+    <ul class="trl" id="trList"></ul>
+    <div class="acts"><button class="btn" type="button" data-close>Close</button></div>
+  </div>
+</div>
 <div class="ovl" id="ovlEst" role="dialog" aria-modal="true" aria-labelledby="eTitle">
   <form class="dlg" id="eForm" novalidate>
     <h3 id="eTitle">How sure are you?</h3>
@@ -1022,11 +1039,9 @@ function addItem(f,g,ml,u){
 }
 function removeWhere(pred,label){
  const d=S.date,before=dayItems(d).slice();if(!before.some(pred))return;
+ const items=before.map((it,i)=>({it,i})).filter(x=>pred(x.it));
  setItems(d,before.filter(x=>!pred(x)));
- showToast('Removed '+label,()=>{
-  const cur=dayItems(d),byId=new Map(cur.map(x=>[x.id,x]));
-  setItems(d,before.filter(b=>pred(b)||byId.has(b.id)).map(b=>byId.get(b.id)||b).concat(cur.filter(c=>!before.some(b=>b.id===c.id))));
- });
+ deleted({type:'items',d,items,msg:'Removed '+label});
 }
 function setGrams(id,g){const d=S.date;setItems(d,dayItems(d).map(x=>x.id===id?Object.assign({},x,{g}):x))}
 
@@ -1556,10 +1571,63 @@ let lastFocus=null;
 function openDlg(id,focus){lastFocus=document.activeElement;$(id).classList.add('on');const f=$(focus);if(f)f.focus()}
 function closeDlg(el){el.classList.remove('on');if(el.id==='ovlSet')applyPalette(sett().palette);if(lastFocus&&lastFocus.focus)lastFocus.focus()}
 let tt=null,undoFn=null;
+function toastHide(ms){clearTimeout(tt);tt=setTimeout(()=>{$('#toast').classList.remove('on');undoFn=null},ms)}
 function showToast(msg,undo){
  $('#toastT').textContent=msg;undoFn=undo||null;$('#toastB').hidden=!undo;$('#toast').classList.add('on');
- clearTimeout(tt);tt=setTimeout(()=>{$('#toast').classList.remove('on');undoFn=null},undo?6000:2600);
+ toastHide(undo?10000:2600);
 }
+/* ---------- recently deleted (kept on this device for 30 days) ---------- */
+const TRK='nutritionLog.trash';
+let TRASH=[];try{TRASH=JSON.parse(localStorage.getItem(TRK)||'[]');if(!Array.isArray(TRASH))TRASH=[]}catch(e){TRASH=[]}
+function trSave(){const cut=Date.now()-30*864e5;TRASH=TRASH.filter(r=>r&&r.t>cut).slice(-80);try{localStorage.setItem(TRK,JSON.stringify(TRASH))}catch(e){}trBtns()}
+function trBtns(){$$('.trOpen').forEach(b=>{if(!b.closest('#sForm'))b.hidden=!TRASH.length})}
+function deleted(rec){rec.id=newId();rec.t=Date.now();TRASH.push(rec);trSave();showToast(rec.msg,()=>restore(rec.id))}
+function trWhat(r){
+ if(r.type==='items')return r.items.length===1?r.items[0].it.n:(r.items[0].it.mn||r.items.length+' foods');
+ if(r.type==='checkin')return 'Check-in for '+nice(r.d,{weekday:'short',month:'short',day:'numeric'});
+ if(r.type==='meal')return 'Saved meal: '+r.meal.name;
+ if(r.type==='food')return 'Label food: '+r.food.n;
+ if(r.type==='rclear')return 'Recent foods list (cleared)';
+ if(r.type==='rhide')return r.n+' (removed from recent foods)';
+ return 'Deleted item';
+}
+function trDetail(r){
+ if(r.type==='items')return (r.items.length>1?r.items.map(x=>x.it.n+' '+fmt(x.it.g)+' g').join(', '):fmt(r.items[0].it.g)+' g')+' · logged on '+short(r.d);
+ if(r.type==='checkin'){const c=r.c||{},a=[];if(r.w>0)a.push(fw(toU(r.w))+' '+unit());if(c.m&&MOODS[c.m-1])a.push(MOODS[c.m-1][0]+' '+MOODS[c.m-1][1]);if(c.n)a.push('“'+(c.n.length>80?c.n.slice(0,80)+'…':c.n)+'”');return a.join(' · ')}
+ if(r.type==='meal')return r.meal.items.length+' foods';
+ return '';
+}
+function restoreRec(r){
+ if(r.type==='items'){
+  const cur=dayItems(r.d).slice(),ids=new Set(cur.map(x=>x.id));
+  r.items.slice().sort((a,b)=>a.i-b.i).forEach(x=>{if(!ids.has(x.it.id))cur.splice(Math.min(x.i,cur.length),0,x.it)});
+  setItems(r.d,cur);return true;
+ }
+ if(r.type==='checkin'){
+  let did=false,clash=false;
+  if(r.w>0){if(S.weights[r.d]>0&&S.weights[r.d]!==r.w)clash=true;else{S.weights=Object.assign({},S.weights,{[r.d]:r.w});saveWeights();did=true}}
+  if(r.c){if(S.checkins[r.d]&&JSON.stringify(S.checkins[r.d])!==JSON.stringify(r.c))clash=true;else{S.checkins=Object.assign({},S.checkins,{[r.d]:r.c});saveCheckins();did=true}}
+  if(S.ck&&S.ck.d===r.d)loadCheckin(r.d);
+  if(clash){showToast(short(r.d)+' already has a new check-in, so '+(did?'only the missing part was put back.':'nothing was replaced.'));return did}
+  return true;
+ }
+ if(r.type==='meal'){const cur=(S.lib.meals||[]).slice();if(!cur.some(m=>m.id===r.meal.id))cur.splice(Math.min(r.i,cur.length),0,r.meal);S.lib={meals:cur,foods:S.lib.foods||[]};saveLib();return true}
+ if(r.type==='food'){const cur=(S.lib.foods||[]).slice();if(!cur.some(f=>String(f.c)===String(r.food.c)))cur.splice(Math.min(r.i,cur.length),0,r.food);S.lib={meals:S.lib.meals||[],foods:cur};saveLib();return true}
+ if(r.type==='rclear'){S.settings=Object.assign({},sett(),{rc:r.prev,rh:r.rh||{}});saveSettings();return true}
+ if(r.type==='rhide'){const r2=Object.assign({},sett().rh||{});delete r2[r.c];S.settings=Object.assign({},sett(),{rh:r2});saveSettings();return true}
+ return true;
+}
+function restore(id,quiet){
+ if(!canWrite())return;
+ const i=TRASH.findIndex(r=>r.id===id);if(i<0)return;const r=TRASH[i];
+ if(restoreRec(r)){TRASH.splice(i,1);trSave();if(!quiet&&$('#toastT').textContent.indexOf('already has')<0)showToast('Restored '+trWhat(r).replace(/^Saved meal: |^Label food: /,''))}
+ renderAll();if($('#ovlTrash').classList.contains('on'))renderTrash();
+}
+function renderTrash(){
+ const when=t=>{const d=new Date(t),n=new Date();return (d.toDateString()===n.toDateString()?'today':d.toLocaleDateString('en-CA',{month:'short',day:'numeric'}))+' '+tmFmt(t)};
+ $('#trList').innerHTML=TRASH.length?TRASH.slice().reverse().map(r=>'<li><span class="tw"><b>'+esc(trWhat(r))+'</b><small>'+esc([trDetail(r),'deleted '+when(r.t)].filter(Boolean).join(' · '))+'</small></span><button class="btn" type="button" data-restore="'+esc(r.id)+'">Restore</button></li>').join(''):'<li><span class="em">Nothing deleted in the last 30 days.</span></li>';
+}
+function openTrash(){renderTrash();const o=$('.ovl.on');if(o)closeDlg(o);openDlg('#ovlTrash','#ovlTrash [data-restore], #ovlTrash [data-close]')}
 
 /* ---------- settings dialog ---------- */
 let sx='f',spal='label';
@@ -1619,11 +1687,11 @@ $('#quick').addEventListener('keydown',e=>{
 $('#quick').addEventListener('click',e=>{
  if(e.target.closest('.qgrip'))return;
  if(e.target.closest('#rcClear')){
-  const prev=sett().rc||0,now=Date.now();S.settings=Object.assign({},sett(),{rc:now,rh:{}});saveSettings();renderQuick();
-  showToast('Cleared recent foods',()=>{S.settings=Object.assign({},sett(),{rc:prev});saveSettings();renderQuick()});return}
+  const prev=sett().rc||0,prh=sett().rh||{},now=Date.now();S.settings=Object.assign({},sett(),{rc:now,rh:{}});saveSettings();renderQuick();
+  deleted({type:'rclear',prev,rh:prh,msg:'Cleared recent foods'});return}
  const x=e.target.closest('[data-rcx]');
- if(x){const c=x.dataset.rcx,rh=Object.assign({},sett().rh||{},{[c]:Date.now()});S.settings=Object.assign({},sett(),{rh});saveSettings();renderQuick();
-  showToast('Removed from recent foods',()=>{const r2=Object.assign({},sett().rh||{});delete r2[c];S.settings=Object.assign({},sett(),{rh:r2});saveSettings();renderQuick()});return}
+ if(x){const c=x.dataset.rcx,nm=(recentMap().get(c)||recentMap().get(+c)||{}).n||'Food',rh=Object.assign({},sett().rh||{},{[c]:Date.now()});S.settings=Object.assign({},sett(),{rh});saveSettings();renderQuick();
+  deleted({type:'rhide',c,n:nm,msg:'Removed from recent foods'});return}
  const m=e.target.closest('[data-meal]');if(m){openMealPick(m.dataset.meal);return}
  if(e.target.closest('#qNewMeal')){openMealEditor(null);return}
  if(e.target.closest('#qNewFood')){openFoodEditor(null);return}
@@ -1843,7 +1911,7 @@ function delCheckin(d){
  const w=Object.assign({},S.weights);delete w[d];const c=Object.assign({},S.checkins);delete c[d];
  S.weights=w;S.checkins=c;if(oldW>0)saveWeights();if(oldC)saveCheckins();
  if(S.ck&&S.ck.d===d)loadCheckin(d);renderHistory();
- showToast('Deleted check-in for '+short(d),()=>{if(oldW>0){S.weights=Object.assign({},S.weights,{[d]:oldW});saveWeights()}if(oldC){S.checkins=Object.assign({},S.checkins,{[d]:oldC});saveCheckins()}if(S.ck&&S.ck.d===d)loadCheckin(d);renderHistory()});
+ deleted({type:'checkin',d,w:oldW>0?oldW:null,c:oldC||null,msg:'Deleted check-in for '+short(d)});
 }
 $('#wList').addEventListener('click',e=>{
  const ed=e.target.closest('[data-edit]');if(ed){loadCheckin(ed.dataset.edit);$('#wForm').scrollIntoView({block:'nearest',behavior:'smooth'});$('#ckNote').focus();return}
@@ -1879,7 +1947,7 @@ $('#mForm').addEventListener('submit',e=>{
 $('#mDel').onclick=()=>{
  const meals=S.lib.meals||[],i=meals.findIndex(m=>m.id===ME.id);if(i<0)return;const gone=meals[i];
  S.lib={meals:meals.filter(m=>m.id!==ME.id),foods:S.lib.foods||[]};saveLib();closeDlg($('#ovlMeal'));renderAll();
- showToast('Deleted meal '+gone.name,()=>{const cur=(S.lib.meals||[]).slice();cur.splice(Math.min(i,cur.length),0,gone);S.lib={meals:cur,foods:S.lib.foods||[]};saveLib();renderAll()});
+ deleted({type:'meal',meal:gone,i,msg:'Deleted meal '+gone.name});
 };
 /* label food editor */
 $('#fForm').addEventListener('submit',e=>{
@@ -1901,7 +1969,7 @@ $('#fForm').addEventListener('submit',e=>{
 $('#fDel').onclick=()=>{
  const foods=S.lib.foods||[],i=foods.findIndex(f=>String(f.c)===String(FE.c));if(i<0)return;const gone=foods[i];
  S.lib={meals:S.lib.meals||[],foods:foods.filter((f,j)=>j!==i)};saveLib();closeDlg($('#ovlFood'));renderAll();
- showToast('Deleted '+gone.n+'. Days already logged keep its values.',()=>{const cur=(S.lib.foods||[]).slice();cur.splice(Math.min(i,cur.length),0,gone);S.lib={meals:S.lib.meals||[],foods:cur};saveLib();renderAll()});
+ deleted({type:'food',food:gone,i,msg:'Deleted '+gone.n+'. Days already logged keep its values.'});
 };
 /* settings */
 $('#sSex').addEventListener('click',e=>{const b=e.target.closest('[data-v]');if(!b)return;sx=b.dataset.v;$$('#sSex .btn').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));protNote()});
@@ -1920,6 +1988,18 @@ $('#sForm').addEventListener('submit',e=>{
 });
 $$('.ovl').forEach(o=>o.addEventListener('click',e=>{if(e.target===o||e.target.closest('[data-close]'))closeDlg(o)}));
 addEventListener('keydown',e=>{if(e.key==='Escape'){const o=$('.ovl.on');if(o)closeDlg(o)}});
+addEventListener('keydown',e=>{
+ if(!(e.ctrlKey||e.metaKey)||e.shiftKey||e.altKey||e.key.toLowerCase()!=='z')return;
+ if(e.target.closest&&e.target.closest('input,textarea,select,[contenteditable]'))return;
+ if($('.ovl.on')&&!$('#ovlTrash').classList.contains('on'))return;
+ const last=TRASH[TRASH.length-1];if(!last||!canWrite())return;
+ e.preventDefault();if(undoFn)undoFn=null;restore(last.id);
+});
+document.addEventListener('click',e=>{const b=e.target.closest('.trOpen');if(b){e.preventDefault();openTrash();return}const r=e.target.closest('[data-restore]');if(r)restore(r.dataset.restore)});
+$('#toast').addEventListener('pointerenter',()=>clearTimeout(tt));
+$('#toast').addEventListener('pointerleave',()=>{if($('#toast').classList.contains('on'))toastHide(undoFn?5000:2000)});
+$('#toast').addEventListener('focusin',()=>clearTimeout(tt));
+trSave();
 const ro=new ResizeObserver(()=>{drawChart()});ro.observe($('#fig'));
 
 /* ---------- start ---------- */
